@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math/big"
 	"os"
 	"time"
 )
@@ -91,6 +92,125 @@ func signClientAssertion(clientID, audience string, key crypto.Signer, alg, kid 
 		return "", err
 	}
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// signRequestObject builds a JWT-Secured Authorization Request (JAR, RFC 9101):
+// a JWT that carries the authorization request parameters as claims, signed with
+// the client's key. iss is the client_id, aud is the authorization server's
+// issuer identifier, and params are merged in alongside the standard time claims.
+func signRequestObject(clientID, audience string, key crypto.Signer, alg, kid string, params map[string]string) (string, error) {
+	now := time.Now()
+	jti, err := randomToken(16)
+	if err != nil {
+		return "", err
+	}
+
+	header := map[string]string{"alg": alg, "typ": "oauth-authz-req+jwt"}
+	if kid != "" {
+		header["kid"] = kid
+	}
+	claims := map[string]any{
+		"iss": clientID,
+		"aud": audience,
+		"jti": jti,
+		"iat": now.Unix(),
+		"nbf": now.Unix(),
+		"exp": now.Add(5 * time.Minute).Unix(),
+	}
+	for k, v := range params {
+		claims[k] = v
+	}
+
+	hb, err := json.Marshal(header)
+	if err != nil {
+		return "", err
+	}
+	cb, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb)
+
+	sig, err := signJWS(key, alg, []byte(signingInput))
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// encodeJWT builds a compact JWS from the given header and claims, signed with key.
+func encodeJWT(key crypto.Signer, alg string, header, claims map[string]any) (string, error) {
+	hb, err := json.Marshal(header)
+	if err != nil {
+		return "", err
+	}
+	cb, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb)
+	sig, err := signJWS(key, alg, []byte(signingInput))
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// publicJWK renders a signer's public key as a JWK (RFC 7517), for the DPoP
+// proof header.
+func publicJWK(key crypto.Signer) (map[string]any, error) {
+	switch pub := key.Public().(type) {
+	case *rsa.PublicKey:
+		eb := big.NewInt(int64(pub.E)).Bytes()
+		return map[string]any{
+			"kty": "RSA",
+			"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+			"e":   base64.RawURLEncoding.EncodeToString(eb),
+		}, nil
+	case *ecdsa.PublicKey:
+		size := (pub.Params().BitSize + 7) / 8
+		x := make([]byte, size)
+		y := make([]byte, size)
+		pub.X.FillBytes(x)
+		pub.Y.FillBytes(y)
+		return map[string]any{
+			"kty": "EC",
+			"crv": pub.Params().Name,
+			"x":   base64.RawURLEncoding.EncodeToString(x),
+			"y":   base64.RawURLEncoding.EncodeToString(y),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported public key type %T", pub)
+	}
+}
+
+// signDPoPProof builds a DPoP proof JWT (RFC 9449): typ "dpop+jwt", the public
+// key in the header jwk, and htm/htu/jti/iat claims binding it to this request.
+// nonce is included when the AS has issued a DPoP-Nonce; ath binds it to an
+// access token (for resource requests) and may be empty.
+func signDPoPProof(key crypto.Signer, alg, htm, htu, nonce, ath string) (string, error) {
+	jwk, err := publicJWK(key)
+	if err != nil {
+		return "", err
+	}
+	jti, err := randomToken(16)
+	if err != nil {
+		return "", err
+	}
+	header := map[string]any{"typ": "dpop+jwt", "alg": alg, "jwk": jwk}
+	claims := map[string]any{
+		"jti": jti,
+		"htm": htm,
+		"htu": htu,
+		"iat": time.Now().Unix(),
+	}
+	if nonce != "" {
+		claims["nonce"] = nonce
+	}
+	if ath != "" {
+		claims["ath"] = ath
+	}
+	return encodeJWT(key, alg, header, claims)
 }
 
 // signJWS produces a JWS signature over data for the given alg.
