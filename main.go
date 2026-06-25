@@ -25,6 +25,15 @@ const (
 	defaultTransportKeyPath  = "Certs/transport.key"
 )
 
+// Static deployment defaults so the web UI runs with just `go run . -serve`.
+const (
+	// defaultClientID is the OpenID Federation RP entity identifier (not the
+	// bare cert CN/UUID, which the AS does not recognise).
+	defaultClientID    = "https://rp.pr-4194.ci.raidiam.io/openid_relying_party/9690ef9c-3276-4376-b691-9b965bb7b1c4"
+	defaultRedirectURI = "http://localhost:14000"
+	defaultServeAddr   = ":14000"
+)
+
 // IssuerMetadata is the OpenID4VCI Credential Issuer Metadata document
 // served at /.well-known/openid-credential-issuer.
 type IssuerMetadata struct {
@@ -74,13 +83,6 @@ type mtlsEndpointAliases struct {
 	PushedAuthorizationRequestEndpoint string `json:"pushed_authorization_request_endpoint"`
 }
 
-// authorizationDetail is one entry of the OpenID4VCI authorization_details array.
-type authorizationDetail struct {
-	Type                      string   `json:"type"`
-	CredentialConfigurationID string   `json:"credential_configuration_id"`
-	Locations                 []string `json:"locations,omitempty"`
-}
-
 type config struct {
 	issuerMetadataURL string
 	clientID          string
@@ -94,6 +96,9 @@ type config struct {
 	scope             string
 	audience          string
 	alg               string
+	prompt            string
+	responseMode      string
+	fullCheck         bool
 }
 
 func main() {
@@ -103,19 +108,21 @@ func main() {
 		addr  string
 	)
 	flag.BoolVar(&serve, "serve", false, "run the web UI instead of the one-shot CLI")
-	flag.StringVar(&addr, "addr", ":8080", "address for the web UI to listen on")
+	flag.StringVar(&addr, "addr", defaultServeAddr, "address for the web UI to listen on")
 	flag.StringVar(&cfg.issuerMetadataURL, "issuer-metadata-url", defaultIssuerMetadataURL, "credential issuer metadata URL")
-	flag.StringVar(&cfg.clientID, "client-id", "", "OAuth client_id (default: signing certificate CommonName)")
+	flag.StringVar(&cfg.clientID, "client-id", defaultClientID, "OAuth client_id; for OpenID Federation this is the full RP entity identifier URL (empty falls back to the signing certificate CommonName, which is only the bare <uuid>)")
 	flag.StringVar(&cfg.signingCertPath, "signing-cert", defaultSigningCertPath, "client signing certificate PEM (client_id source)")
 	flag.StringVar(&cfg.signingKeyPath, "signing-key", defaultSigningKeyPath, "client signing key PEM (signs private_key_jwt)")
 	flag.StringVar(&cfg.transportCertPath, "transport-cert", defaultTransportCertPath, "client transport certificate PEM (mTLS)")
 	flag.StringVar(&cfg.transportKeyPath, "transport-key", defaultTransportKeyPath, "client transport key PEM (mTLS)")
 	flag.StringVar(&cfg.kid, "kid", "", "key id (kid) header for the client assertion (optional)")
-	flag.StringVar(&cfg.redirectURI, "redirect-uri", "", "redirect_uri registered for the client (required)")
+	flag.StringVar(&cfg.redirectURI, "redirect-uri", defaultRedirectURI, "redirect_uri registered for the client")
 	flag.StringVar(&cfg.credConfigID, "credential", "happy-path-credential", "credential_configuration_id to request")
 	flag.StringVar(&cfg.scope, "scope", "openid", "OAuth scope")
 	flag.StringVar(&cfg.audience, "aud", "", "client assertion audience (default: authorization server issuer)")
 	flag.StringVar(&cfg.alg, "alg", "", "client assertion signing alg, PS256/RS256/ES256 (default: from key type)")
+	flag.StringVar(&cfg.prompt, "prompt", "", "OIDC prompt value; empty (default) reuses the existing login session, 'login' forces re-authentication each flow")
+	flag.StringVar(&cfg.responseMode, "response-mode", "query", "OAuth response_mode for the authorization response (query keeps the code in the redirect URL; empty to omit)")
 	flag.Parse()
 
 	if serve {

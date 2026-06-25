@@ -40,8 +40,10 @@ func insecureTransport() *http.Transport {
 	}
 }
 
-// clientIDFromCert reads the client certificate's subject CommonName, which the
-// Raidiam directory uses as the client_id.
+// clientIDFromCert reads the client certificate's subject CommonName (a bare
+// UUID). Note: OpenID Federation deployments (e.g. Raidiam's bank AS) expect the
+// full RP entity identifier URL as client_id, of which this CN is only the last
+// path segment — pass the full URL via -client-id in that case.
 func clientIDFromCert(certPath string) (string, error) {
 	data, err := os.ReadFile(certPath)
 	if err != nil {

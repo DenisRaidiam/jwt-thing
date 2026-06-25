@@ -36,6 +36,36 @@ func TestRenderStepsPage(t *testing.T) {
 	}
 }
 
+func TestRenderTokenPage(t *testing.T) {
+	s := newServer(config{})
+	rec := httptest.NewRecorder()
+	s.render(rec, pageData{
+		Title: "Token exchange",
+		Steps: []Step{{Title: "Token exchange", Status: stepOK}},
+		Token: &tokenView{
+			AccessToken:           "at-abc123",
+			TokenType:             "Bearer",
+			ExpiresIn:             300,
+			Scope:                 "openid happy-path-credential",
+			CredentialIdentifiers: []string{"cred-id-1", "cred-id-2"},
+		},
+	})
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"Access token received.",
+		"at-abc123",
+		"Bearer",
+		"credential_identifiers",
+		"cred-id-1",
+		"cred-id-2",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("rendered token page missing %q", want)
+		}
+	}
+}
+
 func TestRenderChoicesPage(t *testing.T) {
 	s := newServer(config{})
 	rec := httptest.NewRecorder()
@@ -64,6 +94,9 @@ func TestRenderChoicesPage(t *testing.T) {
 		"auth.bank2.ci.raidiam.io",
 		`name="as" value="https://auth.bank1.ci.raidiam.io"`,
 		"Use this server",
+		"I'm Feeling Lucky",
+		"imFeelingLucky()",
+		`id="wheel"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("choices page missing %q", want)
