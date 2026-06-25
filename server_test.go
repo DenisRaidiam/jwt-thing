@@ -97,6 +97,13 @@ func TestRenderChoicesPage(t *testing.T) {
 		"I'm Feeling Lucky",
 		"imFeelingLucky()",
 		`id="wheel"`,
+		`id="predictPick"`,        // prediction picker
+		"confirmPrediction()",     // spin after predicting
+		"You won!",                // win popup
+		"Not this time",           // lose popup
+		"Second guess",            // validity second-guess prompt
+		"proceedLucky('valid')",   // proceed after guessing valid
+		"proceedLucky('invalid')", // proceed after guessing invalid
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("choices page missing %q", want)

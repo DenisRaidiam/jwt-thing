@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 // stepStatus marks how a flow step ended.
@@ -36,21 +38,22 @@ type Step struct {
 // FlowResult is the full record of an authorization-request build, including
 // every step (for display) and the artefacts needed for the token exchange.
 type FlowResult struct {
-	Steps         []Step
-	ClientID      string
-	AuthURL       string
-	RequestURI    string
-	ExpiresIn     int
-	CodeVerifier  string
-	State         string
-	Nonce         string
-	TokenEndpoint string
-	ASIssuer      string
-	Token         *tokenResponse
-	Credentials   []string
-	Validation    *credentialValidation
-	FullCheck     []fullCheckRow
-	Exchanges     []HTTPExchange
+	Steps          []Step
+	ClientID       string
+	AuthURL        string
+	RequestURI     string
+	ExpiresIn      int
+	CodeVerifier   string
+	State          string
+	Nonce          string
+	TokenEndpoint  string
+	ASIssuer       string
+	Token          *tokenResponse
+	Credentials    []string
+	Validation     *credentialValidation
+	SDVerification *credentialValidation
+	FullCheck      []fullCheckRow
+	Exchanges      []HTTPExchange
 }
 
 // fullCheckRow is one credential's result in full-check mode.
@@ -371,6 +374,11 @@ func requestCredential(ctx context.Context, cfg config, accessToken, tokenType, 
 	lg := newHTTPLog()
 	defer func() { res.Exchanges = lg.snapshot() }()
 
+	// Default verdict: every verification step fails until a presentation is
+	// actually built and verified below. This keeps the §7.3 table on screen
+	// even when issuance fails before a credential is produced.
+	res.SDVerification = notRunSDVerification("not reached — no credential was issued to verify")
+
 	if accessToken == "" {
 		return res, res.fail("Credential request", fmt.Errorf("no access token (run the token exchange first)"))
 	}
@@ -457,6 +465,9 @@ func requestCredential(ctx context.Context, cfg config, accessToken, tokenType, 
 	if len(res.Credentials) > 0 {
 		v := validateCredential(res.Credentials[0], holderKey)
 		res.Validation = &v
+		// §7.1/§7.3: build a Holder presentation (SD-JWT+KB) and run the full
+		// Verifier procedure over it, then record the per-step verdict.
+		verifyIssuedPresentation(ctx, metaClient, res, res.Credentials[0], holderKey, proofAlg, issuer.CredentialIssuer)
 	}
 
 	fields := []Field{
@@ -474,6 +485,45 @@ func requestCredential(ctx context.Context, cfg config, accessToken, tokenType, 
 	}
 	res.ok("Credential request", fields...)
 	return res, nil
+}
+
+// verifyIssuedPresentation acts as the Verifier (§7.1/§7.3): it resolves the
+// issuer's key, has the Holder build an SD-JWT+KB presentation bound to a fresh
+// nonce and a verifier audience, runs the full verification, and appends the
+// per-step verdict as a flow step. It never aborts the flow.
+func verifyIssuedPresentation(ctx context.Context, client *http.Client, res *FlowResult, raw string, holderKey crypto.Signer, holderAlg, credentialIssuer string) {
+	iss, kid := issuerRefs(strings.Split(strings.TrimSpace(raw), "~")[0])
+
+	issuerKey, keyErr := resolveIssuerKey(ctx, client, iss, kid)
+
+	// The Holder presents to a Verifier: bind the KB-JWT to a fresh nonce and
+	// the verifier's audience, then verify with those same expected values.
+	verifierNonce, _ := randomToken(16)
+	verifierAud := credentialIssuer // stand-in verifier identifier for the demo
+	pres, err := buildPresentation(raw, holderKey, holderAlg, verifierAud, verifierNonce)
+	if err != nil {
+		res.fail("SD-JWT verification (§7.3)", fmt.Errorf("build presentation: %w", err))
+		return
+	}
+
+	v := verifySDJWT(pres, sdVerifyOptions{
+		IssuerKey:         issuerKey,
+		RequireKeyBinding: true,
+		ExpectedAudience:  verifierAud,
+		ExpectedNonce:     verifierNonce,
+		IatLeeway:         5 * time.Minute,
+	})
+
+	// Prepend the issuer-key resolution as a verification step so it shows in
+	// the verdict table.
+	keyCheck := credentialCheck{
+		Name:     "Issuer key resolved",
+		OK:       keyErr == nil,
+		Detail:   errOr(keyErr, "resolved from jwt-vc-issuer metadata"),
+		Expected: "a public key published at <iss>/.well-known/jwt-vc-issuer",
+	}
+	checks := append([]credentialCheck{keyCheck}, v.Checks...)
+	res.SDVerification = &credentialValidation{Valid: v.Valid, Checks: checks}
 }
 
 // mustSigningKey loads the signing key (used as the DPoP key); on error it
@@ -646,6 +696,21 @@ func printSteps(w io.Writer, res *FlowResult) {
 		}
 		for _, f := range s.Fields {
 			fmt.Fprintf(w, "      %s: %s\n", f.Key, f.Value)
+		}
+		fmt.Fprintln(w)
+	}
+	if res.SDVerification != nil {
+		verdict := "VALID"
+		if !res.SDVerification.Valid {
+			verdict = "INVALID"
+		}
+		fmt.Fprintf(w, "SD-JWT presentation verification (§7.1/§7.3) — %s\n", verdict)
+		for _, c := range res.SDVerification.Checks {
+			mark := "PASS"
+			if !c.OK {
+				mark = "FAIL"
+			}
+			fmt.Fprintf(w, "  [%s] %s\n        actual:   %s\n        expected: %s\n", mark, c.Name, c.Detail, c.Expected)
 		}
 		fmt.Fprintln(w)
 	}

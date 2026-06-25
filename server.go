@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"html/template"
 	"log"
 	"net/http"
@@ -23,6 +24,11 @@ type session struct {
 	tokenType     string
 	credentialID  string
 	fullCheck     bool
+	// Lucky-spin game state, carried to the verdict screen for the final share.
+	luckyPlayed   bool
+	luckyWon      bool   // wheel landed on the predicted credential
+	predicted     string // the credential the user bet on
+	validityGuess string // "valid" or "invalid": the second guess
 	createdAt     time.Time
 }
 
@@ -73,18 +79,32 @@ func startServer(addr string, cfg config) error {
 
 // pageData is the view model for the UI template.
 type pageData struct {
-	Title       string
-	Credential  string
-	Steps       []Step
-	AuthURL     string
-	Error       string
-	Callback    *callbackView
-	Choices     *choicesView
-	Token       *tokenView
-	Credentials []credentialView
-	Validation  *credentialValidation
-	FullCheck   []fullCheckRow
-	Exchanges   []HTTPExchange
+	Title          string
+	Credential     string
+	Steps          []Step
+	AuthURL        string
+	Error          string
+	Callback       *callbackView
+	Choices        *choicesView
+	Token          *tokenView
+	Credentials    []credentialView
+	Validation     *credentialValidation
+	SDVerification *credentialValidation
+	FullCheck      []fullCheckRow
+	Exchanges      []HTTPExchange
+	Lucky          *luckyResultView
+}
+
+// luckyResultView carries the lucky-spin game outcome to the verdict screen so
+// the final share popup can report both guesses.
+type luckyResultView struct {
+	WheelWon        bool   // the wheel landed on the predicted credential
+	Predicted       string // credential the user bet on
+	Actual          string // credential actually selected
+	ValidityGuess   string // "valid" or "invalid"
+	ActualValid     bool   // whether the credential actually verified
+	ValidityCorrect bool   // the validity guess matched the verdict
+	ShareText       string // pre-built message for sharing both results
 }
 
 type credentialView struct {
@@ -200,6 +220,10 @@ func (s *server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			asIssuer:      res.ASIssuer,
 			credConfigID:  cfg.credConfigID,
 			fullCheck:     cfg.fullCheck,
+			luckyPlayed:   q.Get("lucky") == "1",
+			luckyWon:      q.Get("lucky_won") == "1",
+			predicted:     q.Get("predicted"),
+			validityGuess: q.Get("validity_guess"),
 			createdAt:     time.Now(),
 		}
 		s.mu.Unlock()
@@ -338,7 +362,11 @@ func (s *server) handleCredential(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.sessions[state]
 	s.mu.Unlock()
 	if !ok || sess.accessToken == "" {
-		s.render(w, pageData{Title: "Credential request", Error: "no access token for this session; run the token exchange first"})
+		s.render(w, pageData{
+			Title:          "Credential request",
+			Error:          "no access token for this session; run the token exchange first",
+			SDVerification: notRunSDVerification("not reached — no access token; run the token exchange first"),
+		})
 		return
 	}
 
@@ -371,6 +399,7 @@ func (s *server) handleCredential(w http.ResponseWriter, r *http.Request) {
 	// The verdict: the validation result if we got a credential, otherwise a
 	// failed verdict carrying the error.
 	data.Validation = res.Validation
+	data.SDVerification = res.SDVerification
 	if data.Validation == nil {
 		found, expected := "no credential issued", "A credential returned with HTTP 200"
 		if err != nil {
@@ -389,7 +418,45 @@ func (s *server) handleCredential(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		data.Error = err.Error()
 	}
+	if sess.luckyPlayed {
+		data.Lucky = buildLuckyResult(sess, data.Validation.Valid)
+	}
 	s.render(w, data)
+}
+
+// buildLuckyResult compares both lucky-spin guesses against the outcome and
+// builds the share message reporting both.
+func buildLuckyResult(sess *session, actualValid bool) *luckyResultView {
+	validityCorrect := (sess.validityGuess == "valid") == actualValid
+	lv := &luckyResultView{
+		WheelWon:        sess.luckyWon,
+		Predicted:       sess.predicted,
+		Actual:          sess.credConfigID,
+		ValidityGuess:   sess.validityGuess,
+		ActualValid:     actualValid,
+		ValidityCorrect: validityCorrect,
+	}
+
+	wheel := "missed"
+	if sess.luckyWon {
+		wheel = "nailed it"
+	}
+	verdict := "INVALID"
+	if actualValid {
+		verdict = "VALID"
+	}
+	valGuess := "valid"
+	if sess.validityGuess == "invalid" {
+		valGuess = "invalid"
+	}
+	validityWord := "wrong"
+	if validityCorrect {
+		validityWord = "right"
+	}
+	lv.ShareText = fmt.Sprintf(
+		"🎲 VCI credential wheel: I bet on %q, landed on %q — %s 🎯. Then I guessed it'd be %s and it was %s — %s ✅. #VerifiableCredentials #SDJWT",
+		sess.predicted, sess.credConfigID, wheel, valGuess, verdict, validityWord)
+	return lv
 }
 
 // handleFullCheck attempts issuance for every credential using the session's
@@ -467,8 +534,9 @@ const uiTemplate = `<!doctype html>
                background: #161a23; font-weight: 600; }
   summary { list-style: none; cursor: pointer; }
   summary::-webkit-details-marker { display: none; }
-  .step-head::before { content: "\25B8"; color: #8aa0c0; font-size: .8rem; }
-  details[open] > .step-head::before { content: "\25BE"; }
+  .step-head::before { content: "\25B8"; color: #8aa0c0; font-size: .8rem;
+                       display: inline-block; transition: transform .2s ease; }
+  details[open] > .step-head::before { transform: rotate(90deg); }
   .badge { font-size: .7rem; padding: .15rem .5rem; border-radius: 999px; font-weight: 700; }
   .ok { background: #143d2b; color: #4ade80; }
   .error { background: #4a1d22; color: #f87171; }
@@ -530,6 +598,16 @@ const uiTemplate = `<!doctype html>
                    width: 0; height: 0; border-left: 13px solid transparent;
                    border-right: 13px solid transparent; border-top: 22px solid #e6e6e6; z-index: 2; }
   #wheel { border-radius: 50%; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+  .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 50;
+                   display: flex; align-items: flex-start; justify-content: center;
+                   padding-top: 4vh; overflow-y: auto; }
+  .modal-box { background: #161a23; border: 1px solid #2a2f3a; border-radius: 12px;
+               padding: 1.5rem 1.8rem; max-width: 480px; width: 90%; text-align: center;
+               box-shadow: 0 12px 48px rgba(0,0,0,.6); }
+  .modal-title { margin: 0 0 .6rem; font-size: 1.4rem; }
+  .modal-box.won { border-color: #16a34a; }
+  .modal-box.lost { border-color: #dc2626; }
+  .modal-actions { margin-top: 1.2rem; display: flex; gap: .6rem; justify-content: center; }
   .vtable { width: 100%; border-collapse: collapse; margin-bottom: 1.5rem; font-size: .82rem; }
   .vtable th, .vtable td { text-align: left; padding: .5rem .7rem; border-bottom: 1px solid #2a2f3a;
                            vertical-align: top; word-break: break-word; }
@@ -538,6 +616,54 @@ const uiTemplate = `<!doctype html>
   .vtable td.res { white-space: nowrap; font-weight: 700; }
   .vtable tr.pass td.res { color: #4ade80; }
   .vtable tr.fail td.res { color: #f87171; }
+
+  /* ---- transitions & animations ---- */
+  body { animation: pageIn .5s ease both; }
+  @keyframes pageIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+  @keyframes slideDown { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes popIn { from { opacity: 0; transform: scale(.85) translateY(12px); } to { opacity: 1; transform: none; } }
+  @keyframes nudge { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+
+  a { transition: color .15s ease; }
+  a:hover { color: #93c5fd; }
+
+  /* buttons lift on hover, press on click */
+  a.button, button.button, .pick { transition: transform .12s ease, box-shadow .2s ease, filter .2s ease, background-color .2s ease; }
+  a.button:hover, button.button:hover, .pick:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(37,99,235,.45); filter: brightness(1.08); }
+  a.button:active, button.button:active, .pick:active { transform: translateY(0) scale(.97); }
+  .next-step .button, .next-step button.button { animation: nudge 2.4s ease-in-out infinite; }
+  .next-step .button:hover { animation: none; }
+
+  /* cards fade up, with a short stagger, and lift on hover */
+  .step { animation: rise .45s ease both; transition: border-color .2s ease, box-shadow .25s ease, transform .15s ease; }
+  .step:hover { border-color: #3b465b; box-shadow: 0 6px 22px rgba(0,0,0,.35); }
+  .step:nth-of-type(1){animation-delay:.02s}.step:nth-of-type(2){animation-delay:.06s}
+  .step:nth-of-type(3){animation-delay:.10s}.step:nth-of-type(4){animation-delay:.14s}
+  .step:nth-of-type(5){animation-delay:.18s}.step:nth-of-type(6){animation-delay:.22s}
+  .step:nth-of-type(7){animation-delay:.26s}.step:nth-of-type(8){animation-delay:.30s}
+  details[open] > dl, details[open] > .err-line { animation: slideDown .25s ease both; }
+
+  /* lists, banners, verdicts ease in */
+  .banner, .cred-banner, .hero, .vtable, .checks { animation: rise .45s ease both; }
+  .check { animation: rise .4s ease both; }
+  .as-item { transition: transform .15s ease, border-color .2s ease, box-shadow .2s ease, background-color .2s ease; }
+  .as-item:hover { transform: translateX(5px); border-color: #3b465b; background: #1b2130; box-shadow: 0 4px 16px rgba(0,0,0,.3); }
+  .badge { transition: transform .15s ease; }
+
+  /* table row hover */
+  .vtable tbody tr { transition: background-color .15s ease; }
+  .vtable tbody tr:hover td { background: #1b2130; }
+
+  /* modal: overlay fades, box pops in */
+  .modal-overlay { animation: fadeIn .2s ease both; }
+  .modal-box { animation: popIn .3s cubic-bezier(.2,.8,.2,1.2) both; }
+  .modal-box.won { animation: popIn .3s cubic-bezier(.2,.8,.2,1.2) both, float 2.2s ease-in-out infinite .3s; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
 </style>
 </head>
 <body>
@@ -567,6 +693,30 @@ const uiTemplate = `<!doctype html>
           <canvas id="wheel" width="320" height="320"></canvas>
         </div>
         <p id="wheelStatus" class="muted">Spinning the wheel of credentials&hellip;</p>
+      </div>
+
+      <!-- Lucky-spin prediction + win/lose popup -->
+      <div id="luckyModal" class="modal-overlay" style="display:none;">
+        <div class="modal-box">
+          <div id="predictPhase">
+            <h3 class="modal-title">&#127922; Place your bet</h3>
+            <p class="muted">Predict which credential the wheel will land on, then spin.</p>
+            <select id="predictPick"></select>
+            <div class="modal-actions">
+              <button class="pick" type="button" onclick="cancelLucky()">Cancel</button>
+              <button class="pick" type="button" id="spinBtn" onclick="confirmPrediction()">Spin the wheel &#127919;</button>
+            </div>
+          </div>
+          <div id="resultPhase" style="display:none;">
+            <h3 class="modal-title" id="resultTitle"></h3>
+            <p id="resultBody"></p>
+            <p class="muted">Second guess: will this credential pass verification?</p>
+            <div class="modal-actions">
+              <button class="pick" type="button" onclick="proceedLucky('valid')">&#9989; It'll be valid</button>
+              <button class="pick" type="button" onclick="proceedLucky('invalid')">&#10060; It'll be invalid</button>
+            </div>
+          </div>
+        </div>
       </div>
       <p>Then pick an authorization server to run the flow against:</p>
       <ul class="as-list">
@@ -655,6 +805,58 @@ const uiTemplate = `<!doctype html>
           {{end}}
         </tbody>
       </table>
+    {{end}}
+  {{end}}
+
+  {{if .SDVerification}}
+    <h2>SD-JWT presentation verification (§7.1 / §7.3)
+      {{if .SDVerification.Valid}}<span class="badge ok">VALID</span>{{else}}<span class="badge error">INVALID</span>{{end}}
+    </h2>
+    <p class="muted">Every step of the SD-JWT and Key Binding verification procedure, with the value found and what a valid presentation requires.</p>
+    <table class="vtable">
+      <thead>
+        <tr><th>Verification step</th><th>Result</th><th>Actual value</th><th>Expected</th></tr>
+      </thead>
+      <tbody>
+        {{range .SDVerification.Checks}}
+          <tr class="{{if .OK}}pass{{else}}fail{{end}}">
+            <td>{{.Name}}</td>
+            <td class="res">{{if .OK}}&#10003; pass{{else}}&#10007; fail{{end}}</td>
+            <td><code>{{.Detail}}</code></td>
+            <td>{{.Expected}}</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  {{end}}
+
+  {{if .Lucky}}
+    {{with .Lucky}}
+      <span id="luckyShareText" style="display:none;">{{.ShareText}}</span>
+      <div id="shareModal" class="modal-overlay">
+        <div class="modal-box {{if and .WheelWon .ValidityCorrect}}won{{else}}lost{{end}}">
+          <h3 class="modal-title">🏁 Your lucky run</h3>
+          <table class="vtable" style="margin:0 0 1rem;">
+            <tbody>
+              <tr class="{{if .WheelWon}}pass{{else}}fail{{end}}">
+                <td>Wheel prediction</td>
+                <td class="res">{{if .WheelWon}}&#10003; won{{else}}&#10007; missed{{end}}</td>
+                <td>bet <code>{{.Predicted}}</code>, landed on <code>{{.Actual}}</code></td>
+              </tr>
+              <tr class="{{if .ValidityCorrect}}pass{{else}}fail{{end}}">
+                <td>Validity guess</td>
+                <td class="res">{{if .ValidityCorrect}}&#10003; right{{else}}&#10007; wrong{{end}}</td>
+                <td>guessed <code>{{.ValidityGuess}}</code>, verdict <code>{{if .ActualValid}}valid{{else}}invalid{{end}}</code></td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="modal-actions">
+            <button class="pick" type="button" onclick="shareLucky()">&#128226; Share results</button>
+            <button class="pick" type="button" onclick="closeShare()">Close</button>
+          </div>
+          <p id="shareNote" class="muted" style="display:none; margin-top:.6rem;"></p>
+        </div>
+      </div>
     {{end}}
   {{end}}
 
@@ -783,30 +985,117 @@ function runFullCheck() {
   h.type = 'hidden'; h.name = 'as'; h.value = servers[0].value; form.appendChild(h);
   form.submit();
 }
+var luckyTarget = -1; // credential index the wheel will land on, set per round
 function imFeelingLucky() {
   var sel = document.getElementById('credential');
   if (!sel || !sel.options.length) return;
   var opts = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+  // Populate the prediction picker and open the modal.
+  var pick = document.getElementById('predictPick');
+  pick.innerHTML = '';
+  opts.forEach(function (o) {
+    var el = document.createElement('option');
+    el.value = o; el.textContent = o; pick.appendChild(el);
+  });
+  showPredictPhase();
+  document.getElementById('luckyModal').style.display = 'flex';
+}
+function showPredictPhase() {
+  document.getElementById('predictPhase').style.display = 'block';
+  document.getElementById('resultPhase').style.display = 'none';
+  document.querySelector('#luckyModal .modal-box').className = 'modal-box';
+}
+function cancelLucky() {
+  document.getElementById('luckyModal').style.display = 'none';
+}
+function confirmPrediction() {
+  var sel = document.getElementById('credential');
+  var opts = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+  var predicted = document.getElementById('predictPick').value;
+  document.getElementById('luckyModal').style.display = 'none';
   var btn = document.getElementById('luckyBtn');
   if (btn) btn.disabled = true;
-  var target = Math.floor(Math.random() * opts.length);
-  spinWheel(opts, target, function () {
-    sel.value = opts[target];
+  luckyTarget = Math.floor(Math.random() * opts.length);
+  spinWheel(opts, luckyTarget, function () {
+    var actual = opts[luckyTarget];
+    sel.value = actual;
     var status = document.getElementById('wheelStatus');
-    if (status) status.textContent = 'Lucky pick: ' + opts[target] + ' — launching…';
-    var servers = document.querySelectorAll('button.pick[name="as"]');
-    if (servers.length) {
-      var server = servers[Math.floor(Math.random() * servers.length)].value;
-      var form = sel.form;
-      var h = document.createElement('input');
-      h.type = 'hidden'; h.name = 'as'; h.value = server;
-      form.appendChild(h);
-      setTimeout(function () { form.submit(); }, 800);
-    } else if (btn) {
-      btn.disabled = false;
-    }
+    if (status) status.textContent = 'Landed on: ' + actual;
+    showLuckyResult(predicted === actual, predicted, actual);
   });
 }
+var luckyWon = false, luckyPredicted = '', luckyActual = '';
+function showLuckyResult(won, predicted, actual) {
+  luckyWon = won; luckyPredicted = predicted; luckyActual = actual;
+  var box = document.querySelector('#luckyModal .modal-box');
+  box.className = 'modal-box ' + (won ? 'won' : 'lost');
+  document.getElementById('resultTitle').innerHTML = won
+    ? '🎉 You won!'
+    : '😢 Not this time';
+  document.getElementById('resultBody').innerHTML = won
+    ? 'You predicted <b>' + predicted + '</b> and the wheel landed on <b>' + actual + '</b>.'
+    : 'You predicted <b>' + predicted + '</b> but the wheel landed on <b>' + actual + '</b>.';
+  document.getElementById('predictPhase').style.display = 'none';
+  document.getElementById('resultPhase').style.display = 'block';
+  document.getElementById('luckyModal').style.display = 'flex';
+}
+// proceedLucky records the second guess (validity) and launches the flow,
+// carrying both guesses to the verdict screen via the query string.
+function proceedLucky(validityGuess) {
+  document.getElementById('luckyModal').style.display = 'none';
+  var sel = document.getElementById('credential');
+  var form = sel.form;
+  function hidden(name, value) {
+    var h = document.createElement('input');
+    h.type = 'hidden'; h.name = name; h.value = value; form.appendChild(h);
+  }
+  hidden('lucky', '1');
+  hidden('lucky_won', luckyWon ? '1' : '0');
+  hidden('predicted', luckyPredicted);
+  hidden('validity_guess', validityGuess);
+  var servers = document.querySelectorAll('button.pick[name="as"]');
+  if (servers.length) {
+    hidden('as', servers[Math.floor(Math.random() * servers.length)].value);
+    form.submit();
+  } else {
+    var btn = document.getElementById('luckyBtn');
+    if (btn) btn.disabled = false;
+  }
+}
+// doShare offers the native share sheet, falling back to social intents and
+// copy-to-clipboard rendered into noteEl.
+function doShare(text, noteEl) {
+  var url = window.location.origin;
+  if (navigator.share) {
+    navigator.share({ title: 'VCI Credential Wheel', text: text, url: url }).catch(function () {});
+    return;
+  }
+  var enc = encodeURIComponent(text), eu = encodeURIComponent(url);
+  var targets = [
+    ['X / Twitter', 'https://twitter.com/intent/tweet?text=' + enc + '&url=' + eu],
+    ['LinkedIn', 'https://www.linkedin.com/sharing/share-offsite/?url=' + eu],
+    ['Facebook', 'https://www.facebook.com/sharer/sharer.php?u=' + eu + '&quote=' + enc],
+    ['WhatsApp', 'https://api.whatsapp.com/send?text=' + enc + '%20' + eu]
+  ];
+  noteEl.innerHTML = 'Share to: ';
+  targets.forEach(function (t, i) {
+    var a = document.createElement('a');
+    a.href = t[1]; a.target = '_blank'; a.rel = 'noopener'; a.textContent = t[0];
+    noteEl.appendChild(a);
+    if (i < targets.length - 1) noteEl.appendChild(document.createTextNode(' · '));
+  });
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(text + ' ' + url).then(function () {
+      noteEl.appendChild(document.createTextNode('  (copied to clipboard)'));
+    }).catch(function () {});
+  }
+  noteEl.style.display = 'block';
+}
+function shareLucky() {
+  var el = document.getElementById('luckyShareText');
+  doShare(el ? el.textContent : '', document.getElementById('shareNote'));
+}
+function closeShare() { document.getElementById('shareModal').style.display = 'none'; }
 function spinWheel(opts, target, done) {
   var wrap = document.getElementById('wheelWrap');
   if (wrap) wrap.style.display = 'block';

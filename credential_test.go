@@ -161,6 +161,108 @@ func TestRenderVerdictPages(t *testing.T) {
 	}
 }
 
+func TestRenderSDVerificationTable(t *testing.T) {
+	s := newServer(config{})
+	rec := httptest.NewRecorder()
+	s.render(rec, pageData{
+		Title: "Credential request",
+		SDVerification: &credentialValidation{Valid: false, Checks: []credentialCheck{
+			{Name: "Issuer signature valid", OK: true, Detail: "verified", Expected: "signature verifies against the issuer's published key"},
+			{Name: "KB-JWT sd_hash matches", OK: false, Detail: "mismatch-hash", Expected: "base64url(SHA-256) over <issuer-jwt>~<disclosures>~ (§4.3.1)"},
+		}},
+	})
+	body := rec.Body.String()
+	for _, want := range []string{
+		"SD-JWT presentation verification (§7.1 / §7.3)",
+		"Verification step", "Actual value", "Expected",
+		"Issuer signature valid", "verified",
+		"KB-JWT sd_hash matches", "mismatch-hash",
+		"base64url(SHA-256) over",
+		"INVALID",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("§7.3 table missing %q", want)
+		}
+	}
+}
+
+func TestNotRunSDVerificationTable(t *testing.T) {
+	v := notRunSDVerification("not reached — no credential was issued to verify")
+	if v.Valid {
+		t.Fatal("not-run verification must be invalid")
+	}
+	if len(v.Checks) != len(sdVerificationSteps) {
+		t.Fatalf("got %d checks, want %d", len(v.Checks), len(sdVerificationSteps))
+	}
+	for _, c := range v.Checks {
+		if c.OK {
+			t.Errorf("step %q should be marked failed", c.Name)
+		}
+	}
+
+	// The table must still render on the end screen for a failed flow.
+	s := newServer(config{})
+	rec := httptest.NewRecorder()
+	s.render(rec, pageData{Title: "Credential request", Error: "boom", SDVerification: v})
+	body := rec.Body.String()
+	for _, want := range []string{
+		"SD-JWT presentation verification (§7.1 / §7.3)",
+		"INVALID",
+		"Issuer signature valid",
+		"KB-JWT sd_hash matches",
+		"not reached", "&#10007; fail",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("failed-flow table missing %q", want)
+		}
+	}
+}
+
+func TestBuildLuckyResult(t *testing.T) {
+	// Won the wheel, guessed valid, and it was invalid → validity wrong.
+	sess := &session{luckyPlayed: true, luckyWon: true, predicted: "credential-3",
+		credConfigID: "credential-3", validityGuess: "valid"}
+	lv := buildLuckyResult(sess, false)
+	if !lv.WheelWon || lv.ValidityCorrect {
+		t.Fatalf("got WheelWon=%v ValidityCorrect=%v, want true/false", lv.WheelWon, lv.ValidityCorrect)
+	}
+	if !strings.Contains(lv.ShareText, "credential-3") || !strings.Contains(lv.ShareText, "INVALID") {
+		t.Errorf("share text missing both results: %q", lv.ShareText)
+	}
+
+	// Guessed invalid and it was invalid → validity right.
+	sess2 := &session{validityGuess: "invalid", predicted: "x", credConfigID: "x", luckyWon: true}
+	if lv2 := buildLuckyResult(sess2, false); !lv2.ValidityCorrect {
+		t.Errorf("guessing invalid for an invalid credential should be correct")
+	}
+}
+
+func TestRenderEndShareModal(t *testing.T) {
+	s := newServer(config{})
+	rec := httptest.NewRecorder()
+	s.render(rec, pageData{
+		Title:      "Credential request",
+		Validation: &credentialValidation{Valid: false},
+		Lucky: &luckyResultView{
+			WheelWon: true, Predicted: "credential-3", Actual: "credential-3",
+			ValidityGuess: "valid", ActualValid: false, ValidityCorrect: false,
+			ShareText: "🎲 VCI credential wheel: I bet ...",
+		},
+	})
+	body := rec.Body.String()
+	for _, want := range []string{
+		`id="shareModal"`, // the end-of-flow share popup
+		"Your lucky run",
+		"Wheel prediction", "Validity guess", // both results in the table
+		"shareLucky()",        // share button
+		`id="luckyShareText"`, // share text payload
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("end share modal missing %q", want)
+		}
+	}
+}
+
 func TestRenderCredentialHeader(t *testing.T) {
 	s := newServer(config{})
 	rec := httptest.NewRecorder()
